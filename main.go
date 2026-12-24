@@ -57,6 +57,7 @@ type AppConfig struct {
 	Port         string
 	ESP32URL     string
 	PollInterval time.Duration
+	HA           HAConfig
 }
 
 type TempStore struct {
@@ -115,7 +116,10 @@ func loadConfigFromINI(filename string) AppConfig {
 				"port = " + cfg.Port + "\n\n" +
 				"[esp32]\n" +
 				"url = " + cfg.ESP32URL + "\n" +
-				"poll_interval = 5s\n"
+				"poll_interval = 5s\n\n" +
+				"[home_assistant]\n" +
+				"url = \n" +
+				"token = \n"
 			if writeErr := os.WriteFile(filename, []byte(defaultContent), 0644); writeErr != nil {
 				log.Printf("Не удалось создать %s: %v", filename, writeErr)
 			} else {
@@ -127,10 +131,15 @@ func loadConfigFromINI(filename string) AppConfig {
 		return cfg
 	}
 
+	currentSection := ""
 	lines := strings.Split(string(data), "\n")
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
+		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			currentSection = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
 			continue
 		}
 
@@ -139,16 +148,40 @@ func loadConfigFromINI(filename string) AppConfig {
 			key := strings.TrimSpace(parts[0])
 			val := strings.TrimSpace(parts[1])
 
-			switch key {
-			case "port":
-				if val != "" {
+			switch currentSection {
+			case "server":
+				if key == "port" && val != "" {
 					cfg.Port = val
 				}
-			case "url":
-				cfg.ESP32URL = val
-			case "poll_interval":
-				if d, parseErr := time.ParseDuration(val); parseErr == nil && d >= time.Second {
-					cfg.PollInterval = d
+			case "esp32":
+				switch key {
+				case "url":
+					cfg.ESP32URL = val
+				case "poll_interval":
+					if d, parseErr := time.ParseDuration(val); parseErr == nil && d >= time.Second {
+						cfg.PollInterval = d
+					}
+				}
+			case "home_assistant":
+				switch key {
+				case "url":
+					cfg.HA.URL = val
+				case "token":
+					cfg.HA.Token = val
+				}
+			default:
+				// Обратная совместимость, если файл без заголовков секций
+				switch key {
+				case "port":
+					if val != "" {
+						cfg.Port = val
+					}
+				case "url":
+					cfg.ESP32URL = val
+				case "poll_interval":
+					if d, parseErr := time.ParseDuration(val); parseErr == nil && d >= time.Second {
+						cfg.PollInterval = d
+					}
 				}
 			}
 		}
@@ -230,6 +263,34 @@ func startESP32Poller(url string, interval time.Duration, store *TempStore, back
 	}
 }
 
+func startHAPoller(ha *HAClient, interval time.Duration, store *BoilerStore, triggerCh <-chan struct{}) {
+	fetch := func() {
+		state, err := ha.FetchBoilerState()
+		if err != nil {
+			log.Printf("Ошибка опроса Home Assistant: %v", err)
+			store.SetError(err.Error())
+			return
+		}
+		store.Set(state)
+	}
+
+	fetch()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			fetch()
+		case <-triggerCh:
+			// Небольшая пауза, чтобы Tuya Local успел применить команду и обновить состояние в HA
+			time.Sleep(800 * time.Millisecond)
+			fetch()
+		}
+	}
+}
+
 func makeTempsHandler(store *TempStore, localFile string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if temps, ok := store.Get(); ok {
@@ -260,6 +321,9 @@ func makeTempsHandler(store *TempStore, localFile string) http.HandlerFunc {
 func main() {
 	cfg := loadConfigFromINI("conf.ini")
 	store := NewTempStore()
+	boilerStore := NewBoilerStore()
+	haClient := NewHAClient(cfg.HA)
+	haTriggerCh := make(chan struct{}, 1)
 
 	loadOrInitTempJSON("temp.json", store)
 
@@ -270,11 +334,23 @@ func main() {
 		log.Printf("URL ESP32 не задан, работаем в режиме чтения локального temp.json")
 	}
 
-	addr := ":" + strings.TrimPrefix(cfg.Port, ":")
+	if haClient.Enabled() {
+		log.Printf("Запуск опроса Home Assistant по адресу %s (интервал: %v)", cfg.HA.URL, cfg.PollInterval)
+		go startHAPoller(haClient, cfg.PollInterval, boilerStore, haTriggerCh)
+	} else {
+		boilerStore.SetError("Home Assistant не настроен в conf.ini")
+		log.Printf("Home Assistant не настроен (проверьте секцию [home_assistant] в conf.ini)")
+	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/temps", makeTempsHandler(store, "temp.json"))
-	mux.Handle("/", getWebHandler())
+	triggerHAPoll := func() {
+		select {
+		case haTriggerCh <- struct{}{}:
+		default:
+		}
+	}
+
+	addr := ":" + strings.TrimPrefix(cfg.Port, ":")
+	mux := newAppMux(store, "temp.json", haClient, boilerStore, triggerHAPoll)
 
 	log.Printf("Сервер запущен на http://localhost%s", addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
